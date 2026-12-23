@@ -1310,6 +1310,42 @@ AstStatBlock* FunctionBuilder::statementPath(uint32_t begin, uint32_t end, uint8
     return make<AstStatBlock>(Location(), array(body));
 }
 
+bool FunctionBuilder::isEmptyTest(uint32_t index) const
+{
+    const Insn& test = flow.insns[index];
+    if (!isConditionalJump(test.op))
+        return false;
+
+    // where control ends up, past jumps and code that does nothing
+    auto follow = [&](uint32_t i) {
+        while (i < flow.insns.size())
+        {
+            const Insn& insn = flow.insns[i];
+            if (insn.op == LOP_NOP || insn.dead)
+                ++i;
+            else if ((insn.op == LOP_JUMP || insn.op == LOP_JUMPX) && insn.target > int(insn.pc))
+                i = uint32_t(flow.insnAtPc[insn.target]);
+            else
+                break;
+        }
+        return i;
+    };
+    return follow(uint32_t(flow.insnAtPc[test.target])) == follow(index + 1);
+}
+
+void FunctionBuilder::emitEffects(const Insn& test, int unit)
+{
+    // the truth of a register can be tested without effect, and its value may still be needed
+    if (test.op == LOP_JUMPIF || test.op == LOP_JUMPIFNOT)
+        return;
+
+    AstExpr* value = jumpCondition(test, unit);
+    if (auto u = value->as<AstExprUnary>(); u && u->op == AstExprUnary::Op::Not)
+        value = u->expr;
+    if (!isPure(value))
+        emitStatement(make<AstStatLocal>(Location(), array<AstLocal*>({declareLocal(-1, "")}), array<AstExpr*>({value}), Location()));
+}
+
 // walkValue's statement form: every path ends with `result = <reg>`.
 void FunctionBuilder::walkStatements(uint32_t i, uint32_t end, uint8_t reg, uint32_t regionBegin, AstLocal* result)
 {
@@ -1324,13 +1360,22 @@ void FunctionBuilder::walkStatements(uint32_t i, uint32_t end, uint8_t reg, uint
 
         if (i == end)
         {
-            emitAssign(resultExpr(), consumeOne(reg, -1));
+            AstExpr* value = consumeOne(reg, -1);
+            if (auto local = value->as<AstExprLocal>(); !local || local->local != result)
+                emitAssign(resultExpr(), value);
             return;
         }
         if (i > end)
             throw DecompileError("short-circuit expression escapes its region");
 
         const Insn& insn = flow.insns[i];
+
+        if (isEmptyTest(i))
+        {
+            emitEffects(insn, -1);
+            ++i;
+            continue;
+        }
 
         if (isConditionalJump(insn.op))
         {
@@ -1348,6 +1393,10 @@ void FunctionBuilder::walkStatements(uint32_t i, uint32_t end, uint8_t reg, uint
             {
                 // `x or rest` / `x and rest`: result = x, then the rest only when x lets it run
                 emitAssign(resultExpr(), consumeOne(reg, -1));
+                // the rest may leave the register as it is
+                state.slots[reg] = Slot{};
+                state.slots[reg].kind = Slot::Kind::Var;
+                state.slots[reg].local = result;
                 AstExpr* cond = resultExpr();
                 if (insn.op == LOP_JUMPIF)
                     cond = make<AstExprUnary>(Location(), AstExprUnary::Op::Not, cond);
@@ -1399,6 +1448,13 @@ AstExpr* FunctionBuilder::walkValue(uint32_t i, uint32_t end, uint8_t reg, uint3
 
         const Insn& insn = flow.insns[i];
 
+        if (isEmptyTest(i))
+        {
+            emitEffects(insn, -1);
+            ++i;
+            continue;
+        }
+
         if (isConditionalJump(insn.op))
         {
             ValueRegion inner;
@@ -1414,7 +1470,11 @@ AstExpr* FunctionBuilder::walkValue(uint32_t i, uint32_t end, uint8_t reg, uint3
 
             if ((insn.op == LOP_JUMPIF || insn.op == LOP_JUMPIFNOT) && LUAU_INSN_A(insn.word) == reg && target == end)
             {
+                Slot tested = state.slots[reg];
                 AstExpr* value = consumeOne(reg, -1);
+                // the rest may leave the register as it is (`"s" and x and y`, tested only for its truth)
+                if (isPure(value))
+                    state.slots[reg] = tested;
                 AstExpr* rest = walkValue(i + 1, end, reg, regionBegin);
                 return make<AstExprBinary>(Location(), insn.op == LOP_JUMPIF ? AstExprBinary::Or : AstExprBinary::And, value, rest);
             }
@@ -2113,6 +2173,13 @@ AstStat* FunctionBuilder::sharedReturn(uint32_t target)
 
 uint32_t FunctionBuilder::emitConditional(uint32_t unit, uint32_t end, LoopContext& loop)
 {
+    const Insn& test = flow.insns[flow.units[unit].first];
+    if (isEmptyTest(flow.units[unit].first))
+    {
+        emitEffects(test, int(unit));
+        return unit + 1;
+    }
+
     uint32_t exitTrue, exitFalse;
     std::vector<ChainNode> chain = parseChain(unit, end, false, exitTrue, exitFalse);
     AstExpr* cond = chain[0].cond;

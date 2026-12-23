@@ -171,6 +171,9 @@ private:
     AstStatBlock* statementPath(uint32_t begin, uint32_t end, uint8_t reg, uint32_t regionBegin, AstLocal* result);
     void walkStatements(uint32_t insn, uint32_t end, uint8_t reg, uint32_t regionBegin, AstLocal* result);
     AstExpr* makeIfElse(AstExpr* cond, AstExpr* ifTrue, AstExpr* ifFalse);
+    // a conditional jump to the next instruction: whether only what evaluating its condition does is left
+    bool isEmptyTest(uint32_t insn) const;
+    void emitEffects(const Insn& test, int unit);
 
     // registers
     std::vector<AstExpr*> consume(const std::vector<uint8_t>& regs, int unit, bool lastIsMultiValue);
