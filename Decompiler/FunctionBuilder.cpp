@@ -2875,7 +2875,23 @@ uint32_t FunctionBuilder::emitInstruction(uint32_t index, int unit)
         if (!storage->empty())
             if (auto group = storage->back().value->as<AstExprGroup>(); group && (group->expr->is<AstExprCall>() || group->expr->is<AstExprVarargs>()))
                 storage->back().value = group->expr;
-        storage->push_back(item);
+
+        // a field the template has a key for goes before the template's constants that come after it, so that the
+        // recompiled template lists its keys in the same order
+        size_t at = storage->size();
+        auto keys = ctx.templateKeys.find(table);
+        auto keyIndex = [&](AstExpr* key) -> size_t {
+            auto s = key ? key->as<AstExprConstantString>() : nullptr;
+            if (!s)
+                return SIZE_MAX;
+            auto it = std::find(keys->second.begin(), keys->second.end(), std::string_view(s->value.data, s->value.size));
+            return it == keys->second.end() ? SIZE_MAX : size_t(it - keys->second.begin());
+        };
+        if (keys != ctx.templateKeys.end())
+            if (size_t index = keyIndex(item.key); index != SIZE_MAX)
+                while (at > 0 && ctx.templateValues.count((*storage)[at - 1].value) && keyIndex((*storage)[at - 1].key) > index)
+                    --at;
+        storage->insert(storage->begin() + at, item);
         table->items = AstArray<AstExprTable::Item>{storage->data(), storage->size()};
     };
 
@@ -3311,8 +3327,14 @@ uint32_t FunctionBuilder::emitInstruction(uint32_t index, int unit)
             items.push_back({kind, key, constant(uint32_t(tpl.templateValues[i]))});
         }
         auto* table = make<AstExprTable>(Location(), AstArray<AstExprTable::Item>{});
+        std::vector<std::string>& keys = ctx.templateKeys[table];
+        for (uint32_t k : tpl.templateKeys)
+            keys.push_back(proto.constants[k].kind == Constant::Kind::String ? constantString(k) : std::string());
         for (const AstExprTable::Item& item : items)
+        {
             appendItem(table, item);
+            ctx.templateValues.insert(item.value);
+        }
         define(unit, a, table);
         break;
     }

@@ -36,6 +36,9 @@ struct DecompileContext
     std::unordered_set<AstLocal*> assignedUpvalues;
     std::deque<std::vector<AstExprTable::Item>> tableItems;
     std::unordered_map<AstExprTable*, std::vector<AstExprTable::Item>*> tableStorage;
+    // DUPTABLE: a template's keys in order, which is the order `pairs` walks them in, and the values it fills in
+    std::unordered_map<AstExprTable*, std::vector<std::string>> templateKeys;
+    std::unordered_set<AstExpr*> templateValues;
     std::unordered_map<uint32_t, int> timesDecompiled; // by proto id
 };
 
