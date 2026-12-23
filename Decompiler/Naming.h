@@ -23,9 +23,15 @@ public:
 
     void pushScope();
     void popScope();
+    size_t scopeCount() const
+    {
+        return scopes.size();
+    }
 
     // Registers a fresh name derived from `base` in the innermost scope; returns storage that lives as long as the allocator.
     const char* declare(const std::string& base);
+    // As declare, but the name stays taken until the scope at index `scope` ends.
+    const char* declareIn(size_t scope, const std::string& base);
 
     // The first candidate not yet visible, or the first candidate when all are taken (declare will suffix it).
     std::string firstAvailable(std::initializer_list<const char*> candidates) const;

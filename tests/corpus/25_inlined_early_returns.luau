@@ -1,7 +1,5 @@
--- roundtrip: xfail O2
 -- Functions with early returns from inside loops or nested branches. At -O2 the compiler inlines them, turning each
--- `return` into a jump past the end of the enclosing loops; that has no structured Luau equivalent, so the decompiler
--- marks the jump with a comment instead of reproducing it.
+-- `return` into a jump past the end of the enclosing loops, which the decompiler writes with a flag.
 
 local function loopReturn(t)
     for i, v in ipairs(t) do

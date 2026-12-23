@@ -90,6 +90,23 @@ private:
         int headerUnit = -1;
         int fallthroughUnit = -1;
         bool usedContinue = false;
+        // units of one iteration, from the start of the body to the latch
+        uint32_t first = 0;
+        uint32_t last = UINT32_MAX;
+        LoopContext* outer = nullptr;
+
+        bool contains(uint32_t unit) const
+        {
+            return unit >= first && unit <= last;
+        }
+    };
+
+    // A forward jump with no structured equivalent (the O2 inliner turns early returns into them). The jump sets `flag` and
+    // leaves the loops around it; everything it skips runs only when the flag is not set.
+    struct Goto
+    {
+        uint32_t target = 0;
+        AstLocal* flag = nullptr;
     };
 
     struct Alternative
@@ -123,8 +140,19 @@ private:
     uint32_t emitLoop(uint32_t unit, uint32_t latch, LoopContext& outer);
     uint32_t emitConditional(uint32_t unit, uint32_t end, LoopContext& loop);
     uint32_t emitNumericFor(uint32_t unit, LoopContext& outer);
+    uint32_t numericForLatch(uint32_t unit) const; // the FORNLOOP of the FORNPREP at `unit`, or 0
     uint32_t emitGenericFor(uint32_t unit, LoopContext& outer);
-    void emitJump(uint32_t unit, uint32_t end, LoopContext& loop);
+    uint32_t emitJump(uint32_t unit, uint32_t end, LoopContext& loop);
+    // whether control that reaches `unit` goes on to `target` through nothing but unconditional jumps
+    bool leadsTo(uint32_t unit, uint32_t target) const;
+    bool isBreak(uint32_t target, const LoopContext& loop) const;
+    bool blockContinuesAt(uint32_t target, uint32_t end) const;
+    // the unit a jump to `target` skips to: a jump back to the header of an enclosing loop is a jump to its latch
+    uint32_t forwardTarget(uint32_t unit, uint32_t target, const LoopContext& loop) const;
+    bool isStructurable(uint32_t unit, uint32_t target) const;
+    std::vector<AstStat*> raiseGoto(uint32_t target, const LoopContext& loop);
+    void addGoto(std::vector<Goto>& list, const Goto& item) const;
+    uint32_t resolveGotos(uint32_t next, uint32_t end, LoopContext& loop, size_t declareAt, bool afterLoop);
     uint32_t emitInstruction(uint32_t insnIndex, int unit);
 
     // conditions
@@ -220,6 +248,12 @@ private:
     uint64_t regionSeqStart = 0;
 
     std::vector<std::vector<uint32_t>> backJumps;
+    // (header, latch) units of every loop; only the header can be entered from outside
+    std::vector<std::pair<uint32_t, uint32_t>> loopRanges;
+
+    std::vector<Goto> gotos;                             // raised in the current block, target not reached yet
+    std::unordered_map<uint32_t, AstLocal*> gotoFlags;   // by target, until the target is reached
+    size_t functionScope = 0;
 };
 
 } // namespace Luau::Decompiler

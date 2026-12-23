@@ -123,6 +123,11 @@ std::string Namer::firstAvailable(std::initializer_list<const char*> candidates)
 
 const char* Namer::declare(const std::string& requested)
 {
+    return declareIn(scopes.size() - 1, requested);
+}
+
+const char* Namer::declareIn(size_t scope, const std::string& requested)
+{
     // a long suggestion (e.g. a field path) makes a poor local name
     bool generic = !isValidIdentifier(requested) || requested.size() > 40;
     std::string base = generic ? "v" : requested;
@@ -139,7 +144,7 @@ const char* Namer::declare(const std::string& requested)
     }
 
     visible.insert(name);
-    scopes.back().push_back(name);
+    scopes[scope].push_back(name);
 
     char* storage = static_cast<char*>(allocator.allocate(name.size() + 1));
     memcpy(storage, name.c_str(), name.size() + 1);

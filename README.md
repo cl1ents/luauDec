@@ -92,7 +92,7 @@ Anything the decompiler cannot express is left as a `-- luauDec: ...` comment, s
 
 ### Known limitations
 
-- At -O2 the compiler inlines small local functions. An inlined `return` from inside a loop becomes a jump past the end of the loop, which has no structured equivalent. luauDec marks it with a comment; see `tests/corpus/25_inlined_early_returns.luau`.
+- At -O2 the compiler inlines small local functions. An inlined `return` from inside a loop becomes a jump past the end of the loop, which has no structured equivalent. luauDec writes it with a `skip` flag: the jump sets the flag and leaves the loop, and the code it skips runs only when the flag is not set.
 - `continue` inside `repeat ... until` loops is not reconstructed.
 - `if ... then return end` chains may come out as consecutive `if` statements instead of `elseif`, because the compiler drops the jumps to the shared end. The behavior is the same.
 

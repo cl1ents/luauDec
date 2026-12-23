@@ -195,7 +195,35 @@ FunctionBuilder::FunctionBuilder(DecompileContext& ctx, const FunctionProto& pro
         const Insn& insn = flow.insns[unit.first];
         if ((insn.op == LOP_JUMPBACK || insn.op == LOP_JUMP || insn.op == LOP_JUMPX) && insn.target <= int(insn.pc))
             backJumps[flow.unitAtPc(insn.target)].push_back(u);
+        if (insn.op == LOP_FORNPREP)
+        {
+            if (uint32_t latch = numericForLatch(u))
+                loopRanges.push_back({u, latch});
+        }
+        else if (insn.op == LOP_FORGPREP || insn.op == LOP_FORGPREP_INEXT || insn.op == LOP_FORGPREP_NEXT)
+            loopRanges.push_back({u, uint32_t(flow.unitAtPc(insn.target))});
     }
+
+    for (uint32_t u = 0; u < backJumps.size(); ++u)
+        if (!backJumps[u].empty())
+            loopRanges.push_back({u, *std::max_element(backJumps[u].begin(), backJumps[u].end())});
+}
+
+// The compiler writes a FORNLOOP for every FORNPREP, after the loops nested in it, which use higher registers. The jump
+// targets of either do not tell where it is: the optimizer threads them through a jump they lead to, e.g. the latch of an
+// outer loop, or a `break` or `continue` that starts the body.
+uint32_t FunctionBuilder::numericForLatch(uint32_t unit) const
+{
+    const Insn& prep = flow.insns[flow.units[unit].first];
+    for (uint32_t u = unit + 1; u < flow.units.size(); ++u)
+    {
+        if (flow.units[u].region >= 0)
+            continue;
+        const Insn& insn = flow.insns[flow.units[u].first];
+        if (insn.op == LOP_FORNLOOP && LUAU_INSN_A(insn.word) == LUAU_INSN_A(prep.word))
+            return u;
+    }
+    return 0;
 }
 
 AstName FunctionBuilder::name(const std::string& text)
@@ -302,6 +330,7 @@ AstStatBlock* FunctionBuilder::buildBody(std::vector<AstLocal*>& params)
 {
     std::vector<AstStat*> body;
     blocks.push_back(&body);
+    functionScope = ctx.namer.scopeCount() - 1;
 
     for (uint8_t r = 0; r < proto.numParams; ++r)
     {
@@ -1727,11 +1756,17 @@ AstStatBlock* FunctionBuilder::emitBlock(uint32_t begin, uint32_t end, LoopConte
     State saved = state;
     std::swap(exits, blockExits);
     std::swap(alternative, blockAlternative);
+    std::vector<Goto> outerGotos = std::move(gotos);
+    gotos.clear();
 
     emitRange(begin, end, loop);
     flushPending(true);
     dropUnreachable(body);
     limitScopes(body);
+
+    for (const Goto& g : gotos)
+        addGoto(outerGotos, g);
+    gotos = std::move(outerGotos);
 
     std::swap(exits, blockExits);
     std::swap(alternative, blockAlternative);
@@ -1757,7 +1792,18 @@ void FunctionBuilder::emitRange(uint32_t begin, uint32_t end, LoopContext& loop)
     {
         try
         {
-            u = emitUnit(u, end, loop);
+            size_t declareAt = blocks.back()->size();
+            uint32_t next = emitUnit(u, end, loop);
+            if (!gotos.empty())
+            {
+                const Unit& unit = flow.units[u];
+                LuauOpcode op = flow.insns[unit.first].op;
+                bool afterLoop = next > u + 1 && unit.region < 0 &&
+                                 (!backJumps[u].empty() || op == LOP_FORNPREP || op == LOP_FORGPREP || op == LOP_FORGPREP_INEXT ||
+                                  op == LOP_FORGPREP_NEXT);
+                next = resolveGotos(next, end, loop, declareAt, afterLoop);
+            }
+            u = next;
         }
         catch (const DecompileError& e)
         {
@@ -1800,8 +1846,7 @@ uint32_t FunctionBuilder::emitUnit(uint32_t u, uint32_t end, LoopContext& loop)
     case LOP_JUMP:
     case LOP_JUMPX:
     case LOP_JUMPBACK:
-        emitJump(u, end, loop);
-        return u + 1;
+        return emitJump(u, end, loop);
     case LOP_FORNPREP:
         return emitNumericFor(u, loop);
     case LOP_FORGPREP:
@@ -1820,39 +1865,188 @@ uint32_t FunctionBuilder::emitUnit(uint32_t u, uint32_t end, LoopContext& loop)
     return next >= flow.insns.size() ? uint32_t(flow.units.size()) : flow.unitOfInsn[next];
 }
 
-void FunctionBuilder::emitJump(uint32_t unit, uint32_t end, LoopContext& loop)
+bool FunctionBuilder::leadsTo(uint32_t unit, uint32_t target) const
 {
-    const Insn& insn = flow.insns[flow.units[unit].first];
-    int target = flow.unitAtPc(insn.target);
-
-    if (target == loop.breakUnit)
-        emitStatement(make<AstStatBreak>(Location()));
-    else if (target == loop.continueUnit || (target == loop.headerUnit && target <= int(unit)))
+    while (unit < target && unit < flow.units.size() && flow.units[unit].region < 0)
     {
-        // the last statement of a block needs no `continue` only if falling off the block reaches the latch too
-        bool fallsThrough = unit + 1 == end &&
-                            (target == int(end) || std::find(exits.begin(), exits.end(), uint32_t(target)) != exits.end());
-        if (!fallsThrough)
-        {
-            loop.usedContinue = true;
-            emitStatement(make<AstStatContinue>(Location()));
-        }
+        const Insn& insn = flow.insns[flow.units[unit].first];
+        if ((insn.op != LOP_JUMP && insn.op != LOP_JUMPX) || insn.target <= int(insn.pc))
+            return false;
+        unit = uint32_t(flow.unitAtPc(insn.target));
     }
-    else if (target == loop.fallthroughUnit || target == int(end))
-    {
-        // jump to the end of the enclosing block: nothing to say
-    }
-    else if (unit + 1 == end && std::find(exits.begin(), exits.end(), uint32_t(target)) != exits.end())
-    {
-        // the last statement of the block jumps where the block continues anyway
-    }
-    else if (AstStat* ret = sharedReturn(uint32_t(target)))
-        emitStatement(ret);
-    else
-        emitStatement(unstructuredJump(uint32_t(target)));
+    return unit == target;
 }
 
-// Jumps with no structured equivalent (the compiler's O2 inliner turns early returns into them) are kept visible as comments.
+bool FunctionBuilder::isBreak(uint32_t target, const LoopContext& loop) const
+{
+    return loop.breakUnit >= 0 && leadsTo(uint32_t(loop.breakUnit), target);
+}
+
+// Whether falling off the end of the current block [.., end) reaches `target`
+bool FunctionBuilder::blockContinuesAt(uint32_t target, uint32_t end) const
+{
+    return leadsTo(end, target) || std::any_of(exits.begin(), exits.end(), [&](uint32_t exit) {
+        return leadsTo(exit, target);
+    });
+}
+
+uint32_t FunctionBuilder::forwardTarget(uint32_t unit, uint32_t target, const LoopContext& loop) const
+{
+    if (target <= unit)
+        for (const LoopContext* l = &loop; l; l = l->outer)
+            if (l->headerUnit == int(target))
+                return uint32_t(l->continueUnit);
+    return target;
+}
+
+// Only forward jumps that do not enter a loop past its header can be written as a flag
+bool FunctionBuilder::isStructurable(uint32_t unit, uint32_t target) const
+{
+    if (target <= unit)
+        return false;
+    for (auto [header, latch] : loopRanges)
+        if (target > header && target <= latch && (unit < header || unit > latch))
+            return false;
+    return true;
+}
+
+void FunctionBuilder::addGoto(std::vector<Goto>& list, const Goto& item) const
+{
+    for (const Goto& g : list)
+        if (g.target == item.target)
+            return;
+    list.push_back(item);
+}
+
+// The statements of a jump to `target`; resolveGotos declares the flag in the block that holds the target.
+std::vector<AstStat*> FunctionBuilder::raiseGoto(uint32_t target, const LoopContext& loop)
+{
+    AstLocal*& flag = gotoFlags[target];
+    if (!flag)
+        flag = make<AstLocal>(AstName(ctx.namer.declareIn(functionScope, "skip")), Location(), nullptr, depth, 0, nullptr);
+    addGoto(gotos, {target, flag});
+
+    std::vector<AstStat*> result;
+    result.push_back(make<AstStatAssign>(
+        Location(), array<AstExpr*>({make<AstExprLocal>(Location(), flag, false)}), array<AstExpr*>({make<AstExprConstantBool>(Location(), true)})
+    ));
+    if (!loop.contains(target))
+        result.push_back(make<AstStatBreak>(Location()));
+    return result;
+}
+
+// After a statement of the block [.., end) that raised jumps: guards the units each jump skips, from `next` on, until its
+// target or the end of the block. Returns the unit to continue at. Jumps out of the block stay in `gotos` for its parent.
+uint32_t FunctionBuilder::resolveGotos(uint32_t next, uint32_t end, LoopContext& loop, size_t declareAt, bool afterLoop)
+{
+    std::vector<Goto> active, leaving;
+    auto flagExpr = [&](const Goto& g) -> AstExpr* {
+        return make<AstExprLocal>(Location(), g.flag, false);
+    };
+    auto declare = [&](const Goto& g) {
+        AstStat* stat = make<AstStatLocal>(
+            Location(), array<AstLocal*>({g.flag}), array<AstExpr*>({make<AstExprConstantBool>(Location(), false)}), Location()
+        );
+        blocks.back()->insert(blocks.back()->begin() + declareAt, stat);
+        gotoFlags.erase(g.target);
+    };
+    auto collect = [&] {
+        for (const Goto& g : gotos)
+            addGoto(loop.contains(g.target) ? active : leaving, g);
+        gotos.clear();
+    };
+
+    collect();
+
+    // the jump left the inner loop only: leave this one too
+    if (afterLoop)
+        for (size_t i = 0; i < leaving.size();)
+        {
+            AstStat* stop = make<AstStatBlock>(Location(), array<AstStat*>({make<AstStatBreak>(Location())}));
+            emitStatement(make<AstStatIf>(Location(), flagExpr(leaving[i]), stop->as<AstStatBlock>(), nullptr, std::nullopt, std::nullopt));
+            if (isBreak(leaving[i].target, loop))
+            {
+                declare(leaving[i]);
+                leaving.erase(leaving.begin() + i);
+            }
+            else
+                ++i;
+        }
+
+    uint32_t pos = next;
+    while (true)
+    {
+        for (size_t i = 0; i < active.size();)
+        {
+            if (active[i].target <= pos || (pos >= end && blockContinuesAt(active[i].target, end)))
+            {
+                declare(active[i]);
+                active.erase(active.begin() + i);
+            }
+            else
+                ++i;
+        }
+        if (active.empty() || pos >= end)
+            break;
+
+        uint32_t stop = end;
+        AstExpr* raised = nullptr;
+        for (const Goto& g : active)
+        {
+            stop = std::min(stop, g.target);
+            raised = raised ? make<AstExprBinary>(Location(), AstExprBinary::Or, raised, flagExpr(g)) : flagExpr(g);
+        }
+
+        flushPending(true);
+        hoist(pos, stop);
+        AstStatBlock* rest = emitBlock(pos, stop, loop, continuing(stop, end));
+        if (rest->body.size > 0)
+            emitStatement(make<AstStatIf>(
+                Location(), make<AstExprUnary>(Location(), AstExprUnary::Op::Not, raised), rest, nullptr, std::nullopt, std::nullopt
+            ));
+        collect();
+        pos = stop;
+    }
+
+    gotos = std::move(active);
+    gotos.insert(gotos.end(), leaving.begin(), leaving.end());
+    return pos;
+}
+
+// Returns the next unit of the block that anything can reach.
+uint32_t FunctionBuilder::emitJump(uint32_t unit, uint32_t end, LoopContext& loop)
+{
+    const Insn& insn = flow.insns[flow.units[unit].first];
+    uint32_t target = forwardTarget(unit, uint32_t(flow.unitAtPc(insn.target)), loop);
+
+    uint32_t next = unit + 1;
+    while (next < end && next != target && flow.jumpSources[next].empty() && backJumps[next].empty())
+        ++next;
+
+    if (next == target || (next == end && blockContinuesAt(target, end)))
+    {
+        // control gets there without a jump
+    }
+    else if (isBreak(target, loop))
+        emitStatement(make<AstStatBreak>(Location()));
+    else if (int(target) == loop.continueUnit)
+    {
+        loop.usedContinue = true;
+        emitStatement(make<AstStatContinue>(Location()));
+    }
+    else if (AstStat* ret = sharedReturn(target))
+        emitStatement(ret);
+    else if (isStructurable(unit, target))
+    {
+        for (AstStat* stat : raiseGoto(target, loop))
+            emitStatement(stat);
+    }
+    else
+        emitStatement(unstructuredJump(target));
+    return next;
+}
+
+// Jumps into the middle of a loop, which the compiler does not write, have no equivalent: they are kept visible as comments.
 AstStat* FunctionBuilder::unstructuredJump(uint32_t target)
 {
     std::string where = "pc " + std::to_string(target < flow.units.size() ? flow.insns[flow.units[target].first].pc : proto.code.size());
@@ -1891,12 +2085,13 @@ uint32_t FunctionBuilder::emitConditional(uint32_t unit, uint32_t end, LoopConte
     uint32_t exitTrue, exitFalse;
     std::vector<ChainNode> chain = parseChain(unit, end, false, exitTrue, exitFalse);
     AstExpr* cond = chain[0].cond;
+    exitFalse = forwardTarget(unit, exitFalse, loop);
 
     auto single = [&](AstStat* stat) {
         return make<AstStatBlock>(Location(), array<AstStat*>({stat}));
     };
 
-    if (int(exitFalse) == loop.breakUnit)
+    if (isBreak(exitFalse, loop) && !(exitFalse > end && blockContinuesAt(exitFalse, end)))
     {
         emitStatement(make<AstStatIf>(
             Location(), negateCondition(ctx.allocator, cond), single(make<AstStatBreak>(Location())), nullptr, std::nullopt, std::nullopt
@@ -1935,10 +2130,18 @@ uint32_t FunctionBuilder::emitConditional(uint32_t unit, uint32_t end, LoopConte
                     elseBegin = exitFalse;
                     elseEnd = uint32_t(x);
                 }
-                else if (x > int(end) && std::find(exits.begin(), exits.end(), uint32_t(x)) != exits.end())
+                else if (x > int(end) && blockContinuesAt(uint32_t(x), end))
                 {
                     hasElse = true;
                     thenEnd = exitFalse - 1;
+                    elseBegin = exitFalse;
+                    elseEnd = end;
+                }
+                else if (x > int(end) && exitFalse < end && loop.contains(uint32_t(x)) && x != loop.continueUnit &&
+                         isStructurable(exitFalse - 1, uint32_t(x)) && !sharedReturn(uint32_t(x)))
+                {
+                    // the then arm jumps out of this block, so the rest of the block is the else arm
+                    hasElse = true;
                     elseBegin = exitFalse;
                     elseEnd = end;
                 }
@@ -1967,7 +2170,7 @@ uint32_t FunctionBuilder::emitConditional(uint32_t unit, uint32_t end, LoopConte
         emitStatement(make<AstStatIf>(Location(), cond, rest, elseBody, std::nullopt, std::nullopt));
         return end;
     }
-    else if (exitFalse > end && exitTrue <= end && std::find(exits.begin(), exits.end(), exitFalse) != exits.end())
+    else if (exitFalse > end && exitTrue <= end && blockContinuesAt(exitFalse, end))
     {
         // a jump to where this block continues (e.g. an inlined early return out of an `if` arm) skips the rest of the
         // block: run the rest only when the jump is not taken
@@ -1984,6 +2187,27 @@ uint32_t FunctionBuilder::emitConditional(uint32_t unit, uint32_t end, LoopConte
             std::nullopt
         ));
         return exitTrue;
+    }
+    else if (isStructurable(unit, exitFalse) && !loop.contains(exitFalse))
+    {
+        emitStatement(make<AstStatIf>(
+            Location(), negateCondition(ctx.allocator, cond), make<AstStatBlock>(Location(), array(raiseGoto(exitFalse, loop))), nullptr,
+            std::nullopt, std::nullopt
+        ));
+        return exitTrue;
+    }
+    else if (isStructurable(unit, exitFalse))
+    {
+        // a jump past the end of the block: the rest of the block is the other arm
+        flushPending(true);
+        hoist(unit, end);
+        AstStatBlock* rest = emitBlock(exitTrue, end, loop, continuing(end, end));
+        AstStatBlock* jump = make<AstStatBlock>(Location(), array(raiseGoto(exitFalse, loop)));
+        if (rest->body.size > 0)
+            emitStatement(make<AstStatIf>(Location(), cond, rest, jump, std::nullopt, std::nullopt));
+        else
+            emitStatement(make<AstStatIf>(Location(), negateCondition(ctx.allocator, cond), jump, nullptr, std::nullopt, std::nullopt));
+        return end;
     }
     else
     {
@@ -2017,7 +2241,6 @@ uint32_t FunctionBuilder::emitConditional(uint32_t unit, uint32_t end, LoopConte
 
 uint32_t FunctionBuilder::emitLoop(uint32_t unit, uint32_t latch, LoopContext& outer)
 {
-    (void)outer;
     uint32_t exit = latch + 1;
 
     flushPending(true);
@@ -2028,6 +2251,9 @@ uint32_t FunctionBuilder::emitLoop(uint32_t unit, uint32_t latch, LoopContext& o
     loop.continueUnit = int(latch);
     loop.headerUnit = int(unit);
     loop.fallthroughUnit = int(latch);
+    loop.first = unit;
+    loop.last = latch;
+    loop.outer = &outer;
 
     State saved = state;
     uint64_t savedSeq = nextSeq;
@@ -2076,26 +2302,10 @@ uint32_t FunctionBuilder::emitLoop(uint32_t unit, uint32_t latch, LoopContext& o
 
 uint32_t FunctionBuilder::emitNumericFor(uint32_t unit, LoopContext& outer)
 {
-    (void)outer;
     const Insn& insn = flow.insns[flow.units[unit].first];
     uint8_t a = LUAU_INSN_A(insn.word);
 
-    // The FORNLOOP jumps back to the instruction after FORNPREP. FORNPREP's own target is usually the instruction after
-    // the FORNLOOP, but the optimizer threads it to wherever that instruction jumps (e.g. the latch of an outer loop).
-    uint32_t bodyPc = insn.pc + insn.length;
-    uint32_t loopUnit = 0;
-    for (uint32_t u = unit + 1; u < flow.units.size(); ++u)
-    {
-        const Unit& candidate = flow.units[u];
-        if (candidate.region >= 0)
-            continue;
-        const Insn& loopInsn = flow.insns[candidate.first];
-        if (loopInsn.op == LOP_FORNLOOP && LUAU_INSN_A(loopInsn.word) == a && loopInsn.target == int(bodyPc))
-        {
-            loopUnit = u;
-            break;
-        }
-    }
+    uint32_t loopUnit = numericForLatch(unit);
     if (loopUnit == 0)
         throw DecompileError("numeric for without FORNLOOP");
     uint32_t exit = loopUnit + 1;
@@ -2122,6 +2332,9 @@ uint32_t FunctionBuilder::emitNumericFor(uint32_t unit, LoopContext& outer)
     slot.web = web;
 
     LoopContext loop;
+    loop.first = unit + 1;
+    loop.last = loopUnit;
+    loop.outer = &outer;
     loop.breakUnit = int(exit);
     loop.continueUnit = int(loopUnit);
     loop.fallthroughUnit = int(loopUnit);
@@ -2137,7 +2350,6 @@ uint32_t FunctionBuilder::emitNumericFor(uint32_t unit, LoopContext& outer)
 
 uint32_t FunctionBuilder::emitGenericFor(uint32_t unit, LoopContext& outer)
 {
-    (void)outer;
     const Insn& insn = flow.insns[flow.units[unit].first];
     uint8_t a = LUAU_INSN_A(insn.word);
     uint32_t loopUnit = uint32_t(flow.unitAtPc(insn.target));
@@ -2186,6 +2398,9 @@ uint32_t FunctionBuilder::emitGenericFor(uint32_t unit, LoopContext& outer)
     }
 
     LoopContext loop;
+    loop.first = unit + 1;
+    loop.last = loopUnit;
+    loop.outer = &outer;
     loop.breakUnit = int(exit);
     loop.continueUnit = int(loopUnit);
     loop.fallthroughUnit = int(loopUnit);
