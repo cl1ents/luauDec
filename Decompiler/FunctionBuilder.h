@@ -71,6 +71,7 @@ private:
         AstExprTable* table = nullptr;
         size_t tableMark = 0;
         bool methodPure = false;
+        bool lateLoad = false; // a local that the compiler loads after the arguments that follow it (see isFastcallArgument)
     };
 
     struct State
@@ -205,6 +206,7 @@ private:
     AstStat* sharedReturn(uint32_t target);
     AstStat* unstructuredJump(uint32_t target);
     bool looksLikeMethod(const FunctionProto& child, uint32_t next, uint8_t target) const;
+    bool isFastcallArgument(uint32_t insn) const;
     // within one expression, global library paths may be read out of order: builtin calls load them after their arguments
     bool isMovable(AstExpr* expr) const;
 

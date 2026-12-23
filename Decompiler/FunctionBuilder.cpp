@@ -481,6 +481,27 @@ bool FunctionBuilder::isPure(AstExpr* e) const
     return false;
 }
 
+// A fast call reads its arguments where they are; the call it falls back to first copies them: `FASTCALL2 max R0 R6; MOVE R5
+// R0; ...; CALL`. The copies come after arguments that follow them in the source (`math.max(n, n - 1)`).
+bool FunctionBuilder::isFastcallArgument(uint32_t index) const
+{
+    for (uint32_t i = index; i-- > 0;)
+        switch (flow.insns[i].op)
+        {
+        case LOP_MOVE:
+        case LOP_LOADK:
+            break;
+        case LOP_FASTCALL1:
+        case LOP_FASTCALL2:
+        case LOP_FASTCALL2K:
+        case LOP_FASTCALL3:
+            return true;
+        default:
+            return false;
+        }
+    return false;
+}
+
 bool FunctionBuilder::isMovable(AstExpr* e) const
 {
     if (e->is<AstExprGlobal>())
@@ -775,7 +796,7 @@ std::vector<AstExpr*> FunctionBuilder::consume(const std::vector<uint8_t>& regs,
     };
 
     auto ordered = [&](const Slot& s) {
-        return (s.kind == Slot::Kind::Pending && !isMovable(s.expr)) || (s.kind == Slot::Kind::Method && !s.methodPure);
+        return (s.kind == Slot::Kind::Pending && !s.lateLoad && !isMovable(s.expr)) || (s.kind == Slot::Kind::Method && !s.methodPure);
     };
 
     for (int attempt = 0;; ++attempt)
@@ -2481,7 +2502,8 @@ uint32_t FunctionBuilder::emitInstruction(uint32_t index, int unit)
         if (!s.table)
             return nullptr;
         bool visible = s.kind == Slot::Kind::Pending || (s.kind == Slot::Kind::Var && s.tableMark == statementCount);
-        bool isCtorStore = regionDepth > 0 || (unit >= 0 && flow.isConstructorStore(uint32_t(unit)));
+        // without a unit this is inside a value region, which only stores into tables it creates
+        bool isCtorStore = regionDepth > 0 || unit < 0 || flow.isConstructorStore(uint32_t(unit));
         return visible && isCtorStore ? s.table : nullptr;
     };
 
@@ -2541,6 +2563,8 @@ uint32_t FunctionBuilder::emitInstruction(uint32_t index, int unit)
         bool truncated = state.slots[b].kind == Slot::Kind::Pending && state.slots[b].truncated;
         AstExpr* value = consumeOne(b, unit);
         define(unit, a, value, truncated && !value->is<AstExprLocal>());
+        if (state.slots[a].kind == Slot::Kind::Pending && value->is<AstExprLocal>())
+            state.slots[a].lateLoad = isFastcallArgument(index);
         break;
     }
 
@@ -2618,6 +2642,13 @@ uint32_t FunctionBuilder::emitInstruction(uint32_t index, int unit)
                 value = consumeOne(a, unit);
                 key = named ? constant(insn.op == LOP_SETUDATAKS ? LUAU_INSN_AUX_KV16(insn.aux) : insn.aux)
                             : make<AstExprConstantNumber>(Location(), double(c + 1));
+            }
+
+            if (tableCtor(b) != table)
+            {
+                // naming the key or value took a statement, and the table was named before it
+                storeTable(unit, b, consumeOne(b, unit), key, value, named ? fieldName.c_str() : nullptr);
+                break;
             }
 
             AstExprTable::Item::Kind kind = AstExprTable::Item::Kind::General;
@@ -2716,6 +2747,13 @@ uint32_t FunctionBuilder::emitInstruction(uint32_t index, int unit)
         Slot& obj = state.slots[b];
         bool ordered = obj.kind == Slot::Kind::Pending && !isMovable(obj.expr);
         uint64_t seq = obj.seq;
+        // operands of the enclosing expression, in lower registers, that were evaluated after the object: it needs a name
+        for (int r = 0; r < a && ordered; ++r)
+        {
+            const Slot& s = state.slots[r];
+            if (r != b && s.kind == Slot::Kind::Pending && !isMovable(s.expr) && s.seq > seq)
+                ordered = false;
+        }
 
         AstExpr* object;
         if (ordered)
@@ -2875,8 +2913,19 @@ uint32_t FunctionBuilder::emitInstruction(uint32_t index, int unit)
 
         if (table && insn.aux == listCount + 1)
         {
-            for (AstExpr* value : consume(regs, unit, true))
-                appendItem(table, {AstExprTable::Item::Kind::List, nullptr, value});
+            std::vector<AstExpr*> values = consume(regs, unit, true);
+            if (tableCtor(a) == table)
+            {
+                for (AstExpr* value : values)
+                    appendItem(table, {AstExprTable::Item::Kind::List, nullptr, value});
+                break;
+            }
+            // naming a value took a statement, and the table was named before it
+            if (c == 0)
+                throw DecompileError("SETLIST with an open value list outside a constructor");
+            AstExpr* object = consumeOne(a, unit);
+            for (size_t i = 0; i < values.size(); ++i)
+                emitAssign(make<AstExprIndexExpr>(Location(), object, make<AstExprConstantNumber>(Location(), double(insn.aux + i))), values[i]);
             break;
         }
 
