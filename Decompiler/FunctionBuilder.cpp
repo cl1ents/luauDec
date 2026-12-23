@@ -3276,6 +3276,51 @@ uint32_t FunctionBuilder::emitInstruction(uint32_t index, int unit)
             for (const AstExprTable::Item& item : table->items)
                 listCount += item.kind == AstExprTable::Item::Kind::List;
 
+        auto emitList = [&](AstExpr* object, const std::vector<AstExpr*>& values) {
+            if (c == 0 && values.empty())
+                throw DecompileError("SETLIST with an open value list outside a constructor");
+            if (!object->is<AstExprLocal>() && (values.size() > 1 || c == 0))
+            {
+                AstLocal* local = declareLocal(-1, "");
+                emitStatement(make<AstStatLocal>(Location(), array<AstLocal*>({local}), array<AstExpr*>({object}), Location()));
+                object = make<AstExprLocal>(Location(), local, false);
+            }
+            size_t fixed = c == 0 ? values.size() - 1 : values.size();
+            for (size_t i = 0; i < fixed; ++i)
+                emitAssign(make<AstExprIndexExpr>(Location(), object, make<AstExprConstantNumber>(Location(), double(insn.aux + i))), values[i]);
+            if (c == 0)
+            {
+                // Statements ran between NEWTABLE and SETLIST (e.g. an O2-inlined call inside a table literal), so the
+                // constructor is already closed; copy the open value list in with generalized iteration.
+                ctx.namer.pushScope();
+                AstLocal* k = declareLocal(-1, "i");
+                AstLocal* v = declareLocal(-1, "v");
+                AstExpr* keyExpr = make<AstExprLocal>(Location(), k, false);
+                int64_t offset = int64_t(insn.aux) + int64_t(fixed) - 1;
+                if (offset > 0)
+                    keyExpr = make<AstExprBinary>(Location(), AstExprBinary::Add, keyExpr, make<AstExprConstantNumber>(Location(), double(offset)));
+                else if (offset < 0)
+                    keyExpr = make<AstExprBinary>(Location(), AstExprBinary::Sub, keyExpr, make<AstExprConstantNumber>(Location(), double(-offset)));
+                AstStat* assign = make<AstStatAssign>(
+                    Location(),
+                    array<AstExpr*>({make<AstExprIndexExpr>(Location(), object, keyExpr)}),
+                    array<AstExpr*>({make<AstExprLocal>(Location(), v, false)})
+                );
+                AstExpr* list = make<AstExprTable>(
+                    Location(),
+                    array<AstExprTable::Item>({{AstExprTable::Item::Kind::List, nullptr, values.back()}})
+                );
+                emitStatement(make<AstStatForIn>(
+                    Location(),
+                    array<AstLocal*>({k, v}),
+                    array<AstExpr*>({list}),
+                    make<AstStatBlock>(Location(), array<AstStat*>({assign})),
+                    true, Location(), true, Location()
+                ));
+                ctx.namer.popScope();
+            }
+        };
+
         if (table && insn.aux == listCount + 1)
         {
             std::vector<AstExpr*> values = consume(regs, unit, true);
@@ -3286,24 +3331,14 @@ uint32_t FunctionBuilder::emitInstruction(uint32_t index, int unit)
                 break;
             }
             // naming a value took a statement, and the table was named before it
-            if (c == 0)
-                throw DecompileError("SETLIST with an open value list outside a constructor");
-            AstExpr* object = consumeOne(a, unit);
-            for (size_t i = 0; i < values.size(); ++i)
-                emitAssign(make<AstExprIndexExpr>(Location(), object, make<AstExprConstantNumber>(Location(), double(insn.aux + i))), values[i]);
+            emitList(consumeOne(a, unit), values);
             break;
         }
 
-        if (c == 0)
-            throw DecompileError("SETLIST with an open value list outside a constructor");
-
         std::vector<uint8_t> all = {a};
         all.insert(all.end(), regs.begin(), regs.end());
-        std::vector<AstExpr*> ops = consume(all, unit, false);
-        for (size_t i = 1; i < ops.size(); ++i)
-            emitAssign(
-                make<AstExprIndexExpr>(Location(), ops[0], make<AstExprConstantNumber>(Location(), double(insn.aux + i - 1))), ops[i]
-            );
+        std::vector<AstExpr*> ops = consume(all, unit, c == 0);
+        emitList(ops[0], std::vector<AstExpr*>(ops.begin() + 1, ops.end()));
         break;
     }
 
