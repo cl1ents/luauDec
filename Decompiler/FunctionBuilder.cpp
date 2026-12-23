@@ -2588,8 +2588,14 @@ uint32_t FunctionBuilder::emitLoop(uint32_t unit, uint32_t latch, LoopContext& o
         chain.clear();
     }
 
+    // a value the header computes and nothing in the condition reads (`repeat local _ = f() until true`) runs before the
+    // test: the header is not a `while` condition
+    bool leftover = std::any_of(state.slots.begin(), state.slots.end(), [&](const Slot& s) {
+        return (s.kind == Slot::Kind::Pending || s.kind == Slot::Kind::Method) && s.seq >= savedSeq && !isPure(s.expr);
+    });
+
     AstStat* stat;
-    if (!chain.empty() && exitFalse == exit && exitTrue <= latch)
+    if (!chain.empty() && !leftover && exitFalse == exit && exitTrue <= latch)
     {
         AstStatBlock* body = emitBlock(exitTrue, latch, loop);
         stat = make<AstStatWhile>(Location(), chain[0].cond, body, true, Location());
