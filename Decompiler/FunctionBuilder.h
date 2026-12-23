@@ -36,6 +36,7 @@ struct DecompileContext
     std::unordered_set<AstLocal*> assignedUpvalues;
     std::deque<std::vector<AstExprTable::Item>> tableItems;
     std::unordered_map<AstExprTable*, std::vector<AstExprTable::Item>*> tableStorage;
+    std::unordered_map<uint32_t, int> timesDecompiled; // by proto id
 };
 
 // Reconstructs one function: structured control flow from jumps, expressions from register traffic, locals from def-use webs.
@@ -138,7 +139,9 @@ private:
     AstStatBlock* emitBlock(uint32_t begin, uint32_t end, LoopContext& loop, std::vector<uint32_t> exits, Alternative alternative);
     AstStatBlock* emitBlock(uint32_t begin, uint32_t end, LoopContext& loop, std::vector<uint32_t> exits = {});
     std::vector<uint32_t> continuing(uint32_t target, uint32_t end) const;
+    void foldMultipleAssignments(std::vector<AstStat*>& body);
     void limitScopes(std::vector<AstStat*>& body);
+    void reuseLocals(std::vector<AstStat*>& body);
     void emitRange(uint32_t begin, uint32_t end, LoopContext& loop);
     uint32_t emitLoop(uint32_t unit, uint32_t latch, LoopContext& outer);
     uint32_t emitConditional(uint32_t unit, uint32_t end, LoopContext& loop);
@@ -181,6 +184,7 @@ private:
     void define(int unit, uint8_t reg, AstExpr* expr, bool truncated = false, bool multret = false);
     void defineGroup(int unit, uint8_t first, uint8_t count, AstExpr* expr);
     bool mustBeVariable(int web, AstExpr* expr) const;
+    uint32_t expressionDepth(AstExpr* expr);
     AstLocal* declareLocal(int web, const std::string& suggestion);
     void materialize(uint8_t reg);
     void flushPending(bool everything);
@@ -244,7 +248,8 @@ private:
     uint64_t nextSeq = 1;
     std::vector<Group> groups;
     std::vector<AstLocal*> webLocals;
-    // locals that a call can assign: upvalues, and locals captured by a closure
+    std::unordered_map<AstExpr*, uint32_t> expressionDepths;
+    // locals that a call can assign: upvalues and locals captured by reference
     std::unordered_set<AstLocal*> sharedLocals;
     std::unordered_map<AstLocal*, double> constantLocals; // never assigned after their declaration: the compiler folds them
 

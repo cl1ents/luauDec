@@ -269,6 +269,59 @@ struct LocalReferences : AstVisitor
     }
 };
 
+// References to locals, how many of each, and which ones closures refer to
+struct LocalUsage : AstVisitor
+{
+    std::unordered_map<AstLocal*, size_t> count;
+    std::unordered_set<AstLocal*> captured;
+    int functions = 0;
+
+    bool visit(AstExprLocal* node) override
+    {
+        ++count[node->local];
+        if (functions > 0)
+            captured.insert(node->local);
+        return true;
+    }
+
+    bool visit(AstExprFunction* node) override
+    {
+        ++functions;
+        node->body->visit(this);
+        --functions;
+        return false;
+    }
+};
+
+struct LocalRenamer : AstVisitor
+{
+    const std::unordered_map<AstLocal*, AstLocal*>& names;
+
+    explicit LocalRenamer(const std::unordered_map<AstLocal*, AstLocal*>& names)
+        : names(names)
+    {
+    }
+
+    bool visit(AstExprLocal* node) override
+    {
+        auto it = names.find(node->local);
+        if (it != names.end())
+            node->local = it->second;
+        return true;
+    }
+};
+
+// more locals in one block than this are regrouped to stay clear of Luau's limit of 200 in scope
+const size_t kMaxBlockLocals = 150;
+
+// a chain of operations deeper than this is split with a local: each level can hold a register, which the block's locals leave
+// about a hundred of, and the emitter recurses into it
+const uint32_t kMaxExpressionDepth = 60;
+
+// a closure that nothing uses (its calls were inlined) is written this many times at most. Inlined copies of a function
+// that contains another such closure repeat it at every level, which doubles the output with each
+const int kMaxUnusedCopies = 4;
+
 std::vector<AstLocal*> declaredLocals(AstStat* stat)
 {
     if (auto local = stat->as<AstStatLocal>())
@@ -288,7 +341,7 @@ void FunctionBuilder::limitScopes(std::vector<AstStat*>& body)
     size_t declared = 0;
     for (AstStat* stat : body)
         declared += declaredLocals(stat).size();
-    if (declared <= 150)
+    if (declared <= kMaxBlockLocals)
         return;
 
     std::unordered_map<AstLocal*, size_t> lastUse;
@@ -328,6 +381,102 @@ void FunctionBuilder::limitScopes(std::vector<AstStat*>& body)
         i = end + 1;
     }
     body = std::move(result);
+    reuseLocals(body);
+}
+
+// Locals whose uses overlap in a chain (`local b = f(a) local c = g(b) ...`) cannot be put in separate scopes. Past the limit,
+// a new local takes over one declared earlier in the block that is not used anymore, as the registers did.
+void FunctionBuilder::reuseLocals(std::vector<AstStat*>& body)
+{
+    size_t total = 0;
+    for (AstStat* stat : body)
+        total += declaredLocals(stat).size();
+    if (total <= kMaxBlockLocals)
+        return;
+
+    LocalUsage usage;
+    std::unordered_map<AstLocal*, size_t> lastUse;
+    for (size_t i = 0; i < body.size(); ++i)
+    {
+        std::unordered_set<AstLocal*> refs;
+        LocalReferences visitor(refs);
+        body[i]->visit(&visitor);
+        body[i]->visit(&usage);
+        for (AstLocal* local : refs)
+            lastUse[local] = i;
+    }
+
+    std::unordered_map<AstLocal*, AstLocal*> names;
+    std::vector<AstLocal*> owned; // declared by a plain `local` in this block and invisible to closures
+    size_t declared = 0;
+    for (size_t i = 0; i < body.size(); ++i)
+    {
+        std::vector<AstLocal*> locals = declaredLocals(body[i]);
+        auto stat = body[i]->as<AstStatLocal>();
+        if (stat && locals.size() == 1 && stat->values.size <= 1 && declared >= kMaxBlockLocals && !usage.captured.count(locals[0]))
+        {
+            auto dead = std::find_if(owned.begin(), owned.end(), [&](AstLocal* local) {
+                return lastUse[local] <= i;
+            });
+            if (dead != owned.end())
+            {
+                names[locals[0]] = *dead;
+                lastUse[*dead] = std::max(i, lastUse[locals[0]]);
+                AstExpr* value = stat->values.size ? stat->values.data[0] : make<AstExprConstantNil>(Location());
+                body[i] = make<AstStatAssign>(
+                    Location(), array<AstExpr*>({make<AstExprLocal>(Location(), *dead, false)}), array<AstExpr*>({value})
+                );
+                continue;
+            }
+        }
+        declared += locals.size();
+        if (stat)
+            for (AstLocal* local : locals)
+                if (!usage.captured.count(local))
+                    owned.push_back(local);
+    }
+
+    LocalRenamer renamer(names);
+    for (AstStat* stat : body)
+        stat->visit(&renamer);
+}
+
+// `local a, b = f()` whose results go through temporaries (an inlined function that returns a call):
+// `local v1, v2 = f() local a = v1 local b = v2`
+void FunctionBuilder::foldMultipleAssignments(std::vector<AstStat*>& body)
+{
+    // temporary -> the statement that moves it to another local
+    std::unordered_map<AstLocal*, size_t> moves;
+    std::unordered_set<AstLocal*> temporaries;
+    for (size_t i = 0; i < body.size(); ++i)
+    {
+        auto stat = body[i]->as<AstStatLocal>();
+        if (!stat || stat->values.size != 1)
+            continue;
+        if (stat->vars.size > 1)
+            temporaries.insert(stat->vars.begin(), stat->vars.end());
+        else if (auto value = stat->values.data[0]->as<AstExprLocal>(); value && temporaries.count(value->local))
+            moves[value->local] = i;
+    }
+    if (moves.empty())
+        return;
+
+    LocalUsage usage;
+    for (AstStat* stat : body)
+        stat->visit(&usage);
+
+    for (AstStat* stat : body)
+        if (auto call = stat ? stat->as<AstStatLocal>() : nullptr; call && call->vars.size > 1)
+            for (size_t k = 0; k < call->vars.size; ++k)
+            {
+                AstLocal*& local = call->vars.data[k];
+                if (auto it = moves.find(local); it != moves.end() && usage.count[local] == 1)
+                {
+                    local = body[it->second]->as<AstStatLocal>()->vars.data[0];
+                    body[it->second] = nullptr;
+                }
+            }
+    body.erase(std::remove(body.begin(), body.end(), nullptr), body.end());
 }
 
 AstStatBlock* FunctionBuilder::buildBody(std::vector<AstLocal*>& params)
@@ -358,6 +507,7 @@ AstStatBlock* FunctionBuilder::buildBody(std::vector<AstLocal*>& params)
     emitRange(0, uint32_t(flow.units.size()), top);
     flushPending(true);
     dropUnreachable(body);
+    foldMultipleAssignments(body);
     limitScopes(body);
 
     if (!body.empty())
@@ -550,6 +700,52 @@ AstLocal* FunctionBuilder::declareLocal(int web, const std::string& suggestion)
     return local;
 }
 
+uint32_t FunctionBuilder::expressionDepth(AstExpr* e)
+{
+    if (auto it = expressionDepths.find(e); it != expressionDepths.end())
+        return it->second;
+
+    uint32_t children = 0;
+    auto child = [&](AstExpr* c) {
+        children = std::max(children, expressionDepth(c));
+    };
+    if (auto g = e->as<AstExprGroup>())
+        child(g->expr);
+    else if (auto u = e->as<AstExprUnary>())
+        child(u->expr);
+    else if (auto b = e->as<AstExprBinary>())
+    {
+        child(b->left);
+        // `a .. b .. c` is one operation, however many operands it has
+        if (b->op == AstExprBinary::Concat)
+            return expressionDepths[e] = std::max(children + 1, expressionDepth(b->right));
+        child(b->right);
+    }
+    else if (auto i = e->as<AstExprIndexName>())
+        child(i->expr);
+    else if (auto i = e->as<AstExprIndexExpr>())
+    {
+        child(i->expr);
+        child(i->index);
+    }
+    else if (auto c = e->as<AstExprCall>())
+    {
+        child(c->func);
+        for (AstExpr* arg : c->args)
+            child(arg);
+    }
+    else if (auto i = e->as<AstExprIfElse>())
+    {
+        child(i->condition);
+        child(i->trueExpr);
+        child(i->falseExpr);
+    }
+    else
+        return 1;
+
+    return expressionDepths[e] = children + 1;
+}
+
 void FunctionBuilder::define(int unit, uint8_t reg, AstExpr* expr, bool truncated, bool multret)
 {
     retire(reg);
@@ -576,7 +772,10 @@ void FunctionBuilder::define(int unit, uint8_t reg, AstExpr* expr, bool truncate
         return;
     }
 
-    if (web >= 0 && mustBeVariable(web, expr))
+    bool tooDeep = !multret && expressionDepth(expr) > kMaxExpressionDepth;
+    if (tooDeep && pureDepth > 0)
+        throw PureViolation{};
+    if (web >= 0 && (tooDeep || mustBeVariable(web, expr)))
     {
         if (multret)
             throw DecompileError("open value list stored in a local");
@@ -604,6 +803,12 @@ void FunctionBuilder::define(int unit, uint8_t reg, AstExpr* expr, bool truncate
     slot.web = web;
     slot.seq = nextSeq++;
     state.slots[reg] = slot;
+
+    if (tooDeep)
+    {
+        flushPending(false);
+        materialize(reg);
+    }
 }
 
 void FunctionBuilder::defineGroup(int unit, uint8_t first, uint8_t count, AstExpr* expr)
@@ -1089,6 +1294,7 @@ AstExpr* FunctionBuilder::closure(
         capture(local);
     }
     next = j;
+    ++ctx.timesDecompiled[child.id];
 
     std::vector<AstLocal*> params;
     AstStatBlock* body;
@@ -1311,6 +1517,8 @@ AstStatBlock* FunctionBuilder::statementPath(uint32_t begin, uint32_t end, uint8
     ctx.namer.popScope();
     blocks.pop_back();
     dropUnreachable(body);
+    foldMultipleAssignments(body);
+    limitScopes(body);
     return make<AstStatBlock>(Location(), array(body));
 }
 
@@ -1854,6 +2062,7 @@ AstStatBlock* FunctionBuilder::emitBlock(uint32_t begin, uint32_t end, LoopConte
     emitRange(begin, end, loop);
     flushPending(true);
     dropUnreachable(body);
+    foldMultipleAssignments(body);
     limitScopes(body);
 
     for (const Goto& g : gotos)
@@ -2847,6 +3056,18 @@ uint32_t FunctionBuilder::emitInstruction(uint32_t index, int unit)
             if (uint32_t(d) >= proto.constants.size() || proto.constants[d].kind != Constant::Kind::Closure)
                 throw DecompileError("DUPCLOSURE without a closure constant");
             protoId = proto.constants[d].proto;
+        }
+
+        int web = regionDepth == 0 && unit >= 0 ? flow.defWeb(uint32_t(unit), a) : -1;
+        if (web >= 0 && !webLocals[web] && flow.webs[web].useCount == 0 && !flow.webs[web].captured &&
+            ctx.timesDecompiled[protoId] >= kMaxUnusedCopies)
+        {
+            retire(a);
+            state.slots[a] = Slot{};
+            uint32_t after = index + 1;
+            while (after < flow.insns.size() && flow.insns[after].op == LOP_CAPTURE)
+                ++after;
+            return after;
         }
 
         uint32_t next;
