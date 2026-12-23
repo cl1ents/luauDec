@@ -199,6 +199,8 @@ private:
 
     // expressions
     AstExpr* constant(uint32_t index);
+    AstExpr* power(AstExpr* base, AstExpr* exponent);
+    void recordConstant(AstLocal* local, int web, AstExpr* value);
     // selfLocal: the variable a recursive closure refers to itself by; selfDeclared: it is new (else it already existed)
     AstExpr* closure(uint32_t insnIndex, const FunctionProto& child, uint32_t& next, uint8_t target, AstLocal*& selfLocal, bool& selfDeclared);
     AstExpr* field(AstExpr* object, const std::string& name);
@@ -244,6 +246,7 @@ private:
     std::vector<AstLocal*> webLocals;
     // locals that a call can assign: upvalues, and locals captured by a closure
     std::unordered_set<AstLocal*> sharedLocals;
+    std::unordered_map<AstLocal*, double> constantLocals; // never assigned after their declaration: the compiler folds them
 
     std::vector<std::vector<AstStat*>*> blocks;
     std::vector<uint32_t> exits;                     // of the block being emitted (see emitBlock)

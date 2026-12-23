@@ -5,7 +5,9 @@
 #include "Luau/BytecodeUtils.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <optional>
 
 namespace Luau::Decompiler
 {
@@ -582,6 +584,7 @@ void FunctionBuilder::define(int unit, uint8_t reg, AstExpr* expr, bool truncate
         if (pureDepth > 0)
             throw PureViolation{};
         AstLocal* local = declareLocal(web, suggestName(expr));
+        recordConstant(local, web, expr);
         if (auto func = expr->as<AstExprFunction>())
             emitStatement(declareFunctionLocal(local, func));
         else if (expr->is<AstExprConstantNil>())
@@ -694,6 +697,7 @@ void FunctionBuilder::materialize(uint8_t reg)
     }
 
     AstLocal* local = declareLocal(slot.web, suggestName(slot.expr));
+    recordConstant(local, slot.web, slot.expr);
     AstStat* stat;
     if (auto func = slot.expr->as<AstExprFunction>())
         stat = declareFunctionLocal(local, func);
@@ -2519,6 +2523,77 @@ uint32_t FunctionBuilder::emitGenericFor(uint32_t unit, LoopContext& outer)
 
 // ---------------------------------------------------------------- instructions
 
+// The value the compiler folds an expression to
+static std::optional<double> constantValue(AstExpr* e, const std::unordered_map<AstLocal*, double>& locals)
+{
+    if (auto n = e->as<AstExprConstantNumber>())
+        return n->value;
+    if (auto l = e->as<AstExprLocal>())
+    {
+        auto it = locals.find(l->local);
+        return it != locals.end() ? std::optional<double>(it->second) : std::nullopt;
+    }
+    if (auto g = e->as<AstExprGroup>())
+        return constantValue(g->expr, locals);
+    if (auto u = e->as<AstExprUnary>(); u && u->op == AstExprUnary::Op::Minus)
+    {
+        std::optional<double> value = constantValue(u->expr, locals);
+        return value ? std::optional<double>(-*value) : std::nullopt;
+    }
+    if (auto b = e->as<AstExprBinary>())
+    {
+        std::optional<double> l = constantValue(b->left, locals);
+        std::optional<double> r = l ? constantValue(b->right, locals) : std::nullopt;
+        if (!r)
+            return std::nullopt;
+        switch (b->op)
+        {
+        case AstExprBinary::Add:
+            return *l + *r;
+        case AstExprBinary::Sub:
+            return *l - *r;
+        case AstExprBinary::Mul:
+            return *l * *r;
+        case AstExprBinary::Div:
+            return *l / *r;
+        default:
+            return std::nullopt;
+        }
+    }
+    return std::nullopt;
+}
+
+void FunctionBuilder::recordConstant(AstLocal* local, int web, AstExpr* value)
+{
+    if (web >= 0 && (flow.webs[web].defCount > 1 || flow.webs[web].capturedByRef))
+        return;
+    if (std::optional<double> constant = constantValue(value, constantLocals))
+        constantLocals[local] = *constant;
+}
+
+// `base ^ exponent` with a constant exponent. The VM computes some of these without pow(), which folding does not: when that
+// changes the result (`-0 ^ 0.5`), the base has to be a variable that the compiler does not fold.
+AstExpr* FunctionBuilder::power(AstExpr* base, AstExpr* exponent)
+{
+    std::optional<double> x = constantValue(base, constantLocals);
+    auto k = exponent->as<AstExprConstantNumber>();
+    if (x && k && (k->value == 2 || k->value == 3 || k->value == 0.5))
+    {
+        double computed = k->value == 2 ? *x * *x : k->value == 3 ? *x * *x * *x : std::sqrt(*x);
+        double folded = std::pow(*x, k->value);
+        bool same = std::isnan(computed) ? std::isnan(folded) : computed == folded && std::signbit(computed) == std::signbit(folded);
+        if (!same)
+        {
+            AstLocal* local = declareLocal(-1, "");
+            AstExpr* variable = make<AstExprLocal>(Location(), local, false);
+            emitStatement(make<AstStatLocal>(Location(), array<AstLocal*>({local}), array<AstExpr*>({base}), Location()));
+            emitStatement(make<AstStatCompoundAssign>(Location(), AstExprBinary::Pow, variable, exponent));
+            return variable;
+        }
+    }
+    return make<AstExprBinary>(Location(), AstExprBinary::Pow, base, exponent);
+}
+
 uint32_t FunctionBuilder::emitInstruction(uint32_t index, int unit)
 {
     const Insn& insn = flow.insns[index];
@@ -2903,11 +2978,13 @@ uint32_t FunctionBuilder::emitInstruction(uint32_t index, int unit)
     case LOP_MULK:
     case LOP_DIVK:
     case LOP_MODK:
-    case LOP_POWK:
     case LOP_IDIVK:
     case LOP_ANDK:
     case LOP_ORK:
         define(unit, a, binary(arith(insn.op), consumeOne(b, unit), constant(c)));
+        break;
+    case LOP_POWK:
+        define(unit, a, power(consumeOne(b, unit), constant(c)));
         break;
 
     case LOP_SUBRK:
