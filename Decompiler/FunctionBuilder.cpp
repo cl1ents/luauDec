@@ -3163,6 +3163,29 @@ uint32_t FunctionBuilder::emitInstruction(uint32_t index, int unit)
         bool method = state.slots[a].kind == Slot::Kind::Method;
         std::vector<uint8_t> regs = {a};
         int lastArg = b == 0 ? insn.multretBase : a + b - 1;
+
+        // a value above the arguments that nothing reads (an inlined function's other results, compiled for their effects)
+        // was evaluated before the call, which clobbers it: name it, and what was evaluated before it, now
+        uint64_t leftover = 0;
+        for (int r = lastArg + 1; r < 256; ++r)
+        {
+            const Slot& s = state.slots[r];
+            if (s.kind == Slot::Kind::Pending && !s.multret && !s.lateLoad && !isPure(s.expr))
+                leftover = std::max(leftover, s.seq + 1);
+        }
+        if (leftover)
+        {
+            std::vector<std::pair<uint64_t, int>> victims;
+            for (int r = 0; r < 256; ++r)
+            {
+                const Slot& s = state.slots[r];
+                if (s.kind == Slot::Kind::Pending && s.seq < leftover && !isMovable(s.expr))
+                    victims.push_back({s.seq, r});
+            }
+            std::sort(victims.begin(), victims.end());
+            for (auto [seq, r] : victims)
+                materialize(uint8_t(r));
+        }
         for (int r = a + (method ? 2 : 1); r <= lastArg; ++r)
             regs.push_back(uint8_t(r));
 
