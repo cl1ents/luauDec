@@ -184,7 +184,9 @@ FunctionBuilder::FunctionBuilder(DecompileContext& ctx, const FunctionProto& pro
     , depth(depth)
 {
     webLocals.assign(flow.webs.size(), nullptr);
-    sharedLocals.insert(this->upvalues.begin(), this->upvalues.end());
+    for (AstLocal* upvalue : this->upvalues)
+        if (ctx.assignedUpvalues.count(upvalue))
+            sharedLocals.insert(upvalue);
     backJumps.resize(flow.units.size());
 
     for (uint32_t u = 0; u < flow.units.size(); ++u)
@@ -341,7 +343,7 @@ AstStatBlock* FunctionBuilder::buildBody(std::vector<AstLocal*>& params)
         params.push_back(local);
         if (flow.paramWebs[r] >= 0)
             webLocals[flow.paramWebs[r]] = local;
-        if (flow.paramWebs[r] >= 0 && flow.webs[flow.paramWebs[r]].captured)
+        if (flow.paramWebs[r] >= 0 && flow.webs[flow.paramWebs[r]].capturedByRef)
             sharedLocals.insert(local);
 
         Slot& slot = state.slots[r];
@@ -519,7 +521,7 @@ AstLocal* FunctionBuilder::declareLocal(int web, const std::string& suggestion)
     if (web >= 0)
     {
         webLocals[web] = local;
-        if (flow.webs[web].captured)
+        if (flow.webs[web].capturedByRef)
             sharedLocals.insert(local);
     }
     return local;
@@ -1019,6 +1021,11 @@ AstExpr* FunctionBuilder::closure(
     {
         const Insn& cap = flow.insns[j];
         uint8_t type = LUAU_INSN_A(cap.word), reg = LUAU_INSN_B(cap.word);
+        auto capture = [&](AstLocal* local) {
+            captured.push_back(local);
+            if (type == LCT_REF)
+                ctx.assignedUpvalues.insert(local);
+        };
 
         if (type == LCT_UPVAL)
         {
@@ -1035,7 +1042,7 @@ AstExpr* FunctionBuilder::closure(
                 throw PureViolation{};
             selfDeclared = !(web >= 0 && webLocals[web]);
             selfLocal = selfDeclared ? declareLocal(web, child.debugName.value_or("fn")) : webLocals[web];
-            captured.push_back(selfLocal);
+            capture(selfLocal);
             continue;
         }
 
@@ -1054,7 +1061,7 @@ AstExpr* FunctionBuilder::closure(
                 throw DecompileError("capture of an undefined register");
             local = state.slots[reg].local;
         }
-        captured.push_back(local);
+        capture(local);
     }
     next = j;
 

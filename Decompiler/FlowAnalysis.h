@@ -64,6 +64,7 @@ struct Web
     int defCount = 0;
     int useCount = 0;
     bool captured = false; // referenced by a closure; must be a named local
+    bool capturedByRef = false; // ... and assigned after its declaration, by the closure or here
     bool loopVariable = false;
     int debugLocal = -1; // index into FunctionProto::locals
     std::vector<uint32_t> defUnits;

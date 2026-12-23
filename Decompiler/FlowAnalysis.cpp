@@ -1050,6 +1050,7 @@ void FlowAnalysis::buildWebs()
 
     // captured registers: closures refer to them by name. Captured by reference: later stores in the same scope update the closure's view.
     std::vector<int> capturedSites;
+    std::vector<int> refCapturedSites;
     for (size_t i = 0; i < useList.size(); ++i)
     {
         auto [u, r] = useList[i];
@@ -1064,18 +1065,30 @@ void FlowAnalysis::buildWebs()
 
         if (LUAU_INSN_A(insn.word) == LCT_REF)
         {
-            for (uint32_t v = u + 1; v < units.size(); ++v)
+            refCapturedSites.push_back(useReaching[i][0]);
+
+            // each way out of the scope closes the upvalue on its own path (`break`, `continue`, the end of the block)
+            std::vector<bool> visited(units.size(), false);
+            std::vector<uint32_t> work(units[u].succs.begin(), units[u].succs.end());
+            while (!work.empty())
             {
+                uint32_t v = work.back();
+                work.pop_back();
+                if (visited[v])
+                    continue;
+                visited[v] = true;
+
                 const Unit& unit = units[v];
                 if (unit.region < 0)
                 {
                     const Insn& next = insns[unit.first];
                     if (next.op == LOP_CLOSEUPVALS && LUAU_INSN_A(next.word) <= r)
-                        break;
+                        continue;
                 }
                 for (uint8_t d : unit.defs)
                     if (d == r)
                         uf.unite(useReaching[i][0], siteOf[key(v, r)]);
+                work.insert(work.end(), unit.succs.begin(), unit.succs.end());
             }
         }
     }
@@ -1187,6 +1200,8 @@ void FlowAnalysis::buildWebs()
 
     for (int site : capturedSites)
         webs[webOf(site)].captured = true;
+    for (int site : refCapturedSites)
+        webs[webOf(site)].capturedByRef = true;
 
     for (size_t i = 0; i < useList.size(); ++i)
     {

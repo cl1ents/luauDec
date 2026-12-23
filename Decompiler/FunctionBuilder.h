@@ -32,6 +32,8 @@ struct DecompileContext
     // the bytecode carries function names (debug level 1+), so `debug.info(f, "n")` sees how each function was declared
     bool functionNames = false;
     std::vector<std::string> comments;
+    // locals captured by reference: the only upvalues that ever change
+    std::unordered_set<AstLocal*> assignedUpvalues;
     std::deque<std::vector<AstExprTable::Item>> tableItems;
     std::unordered_map<AstExprTable*, std::vector<AstExprTable::Item>*> tableStorage;
 };
