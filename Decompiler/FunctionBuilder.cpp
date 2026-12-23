@@ -3220,13 +3220,31 @@ uint32_t FunctionBuilder::emitInstruction(uint32_t index, int unit)
     case LOP_MUL:
     case LOP_DIV:
     case LOP_MOD:
-    case LOP_POW:
     case LOP_IDIV:
     case LOP_AND:
     case LOP_OR:
     {
         std::vector<AstExpr*> ops = consume({b, c}, unit, false);
         define(unit, a, binary(arith(insn.op), ops[0], ops[1]));
+        break;
+    }
+    case LOP_POW:
+    {
+        std::vector<AstExpr*> ops = consume({b, c}, unit, false);
+        // A constant exponent in a register (the function has too many constants for POWK) is computed with pow(); as
+        // POWK, which the compiler gives a constant exponent, `^ 2`, `^ 3` and `^ 0.5` are not, and round differently.
+        // The exponent has to be a variable the compiler does not fold
+        std::optional<double> k = constantValue(ops[1], constantLocals);
+        if (k && (*k == 2 || *k == 3 || *k == 0.5))
+        {
+            if (pureDepth > 0)
+                throw PureViolation{};
+            AstLocal* local = declareLocal(-1, "exponent");
+            emitStatement(make<AstStatLocal>(Location(), array<AstLocal*>({local}), AstArray<AstExpr*>{}, std::nullopt));
+            emitAssign(make<AstExprLocal>(Location(), local, false), ops[1]);
+            ops[1] = make<AstExprLocal>(Location(), local, false);
+        }
+        define(unit, a, binary(AstExprBinary::Pow, ops[0], ops[1]));
         break;
     }
 
