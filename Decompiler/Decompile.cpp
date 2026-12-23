@@ -54,6 +54,9 @@ std::string decompile(std::string_view bytecode)
 
     Allocator allocator;
     DecompileContext ctx(chunk, allocator, collectGlobals(chunk));
+    for (const FunctionProto& proto : chunk.protos)
+        if (proto.debugName || !proto.lines.empty())
+            ctx.functionNames = true;
 
     AstStatBlock* root;
     try

@@ -375,11 +375,27 @@ void FunctionBuilder::emitAssign(AstExpr* target, AstExpr* value)
     emitStatement(make<AstStatAssign>(Location(), array<AstExpr*>({target}), array<AstExpr*>({value})));
 }
 
+bool FunctionBuilder::keepsName(AstExpr* func, const char* name) const
+{
+    if (!ctx.functionNames)
+        return true;
+    const char* debugname = func->as<AstExprFunction>()->debugname.value;
+    return debugname && strcmp(debugname, name) == 0;
+}
+
+AstStat* FunctionBuilder::declareFunctionLocal(AstLocal* local, AstExprFunction* func)
+{
+    if (keepsName(func, local->name.value))
+        return make<AstStatLocalFunction>(Location(), local, func, false, Position::missing());
+    return make<AstStatLocal>(Location(), array<AstLocal*>({local}), array<AstExpr*>({func}), Location());
+}
+
 void FunctionBuilder::storeTable(int unit, uint8_t tableReg, AstExpr* table, AstExpr* key, AstExpr* value, const char* fieldName)
 {
     AstExpr* target = fieldName ? field(table, fieldName) : make<AstExprIndexExpr>(Location(), table, key);
 
-    if (auto func = value->as<AstExprFunction>(); func && fieldName && isNameChain(table) && isValidIdentifier(fieldName))
+    if (auto func = value->as<AstExprFunction>();
+        func && fieldName && isNameChain(table) && isValidIdentifier(fieldName) && keepsName(func, fieldName))
     {
         if (func->args.size > 0 && func->args.data[0]->name == "self")
         {
@@ -515,7 +531,7 @@ void FunctionBuilder::define(int unit, uint8_t reg, AstExpr* expr, bool truncate
             throw PureViolation{};
         AstLocal* local = declareLocal(web, suggestName(expr));
         if (auto func = expr->as<AstExprFunction>())
-            emitStatement(make<AstStatLocalFunction>(Location(), local, func, false, Position::missing()));
+            emitStatement(declareFunctionLocal(local, func));
         else if (expr->is<AstExprConstantNil>())
             emitStatement(make<AstStatLocal>(Location(), array<AstLocal*>({local}), AstArray<AstExpr*>{}, std::nullopt));
         else
@@ -628,7 +644,7 @@ void FunctionBuilder::materialize(uint8_t reg)
     AstLocal* local = declareLocal(slot.web, suggestName(slot.expr));
     AstStat* stat;
     if (auto func = slot.expr->as<AstExprFunction>())
-        stat = make<AstStatLocalFunction>(Location(), local, func, false, Position::missing());
+        stat = declareFunctionLocal(local, func);
     else
         stat = make<AstStatLocal>(Location(), array<AstLocal*>({local}), array<AstExpr*>({slot.expr}), Location());
 
@@ -2306,7 +2322,7 @@ uint32_t FunctionBuilder::emitInstruction(uint32_t index, int unit)
     {
         AstExpr* value = consumeOne(a, unit);
         AstExpr* target = make<AstExprGlobal>(Location(), name(constantString(insn.aux)));
-        if (auto func = value->as<AstExprFunction>())
+        if (auto func = value->as<AstExprFunction>(); func && keepsName(func, constantString(insn.aux).c_str()))
             emitStatement(make<AstStatFunction>(Location(), target, func));
         else
             emitAssign(target, value);
@@ -2377,7 +2393,12 @@ uint32_t FunctionBuilder::emitInstruction(uint32_t index, int unit)
 
             AstExprTable::Item::Kind kind = AstExprTable::Item::Kind::General;
             if (auto s = key->as<AstExprConstantString>())
-                kind = recordKey(std::string(s->value.data, s->value.size));
+            {
+                std::string text(s->value.data, s->value.size);
+                // `name = function` names the function; `["name"] = function` does not
+                if (!value->is<AstExprFunction>() || keepsName(value, text.c_str()))
+                    kind = recordKey(text);
+            }
             appendItem(table, {kind, key, value});
             break;
         }
@@ -2434,10 +2455,22 @@ uint32_t FunctionBuilder::emitInstruction(uint32_t index, int unit)
         {
             // a recursive function; an existing variable (e.g. `local f` declared earlier and captured by other closures)
             // is assigned, not declared again: a second `local function f` would leave the earlier captures nil
-            if (selfDeclared)
-                emitStatement(make<AstStatLocalFunction>(Location(), self, func->as<AstExprFunction>(), false, Position::missing()));
+            // `local function f` and `function f` name the function f; when it had another name (or none), the variable is
+            // declared first and assigned
+            AstExpr* selfExpr = make<AstExprLocal>(Location(), self, false);
+            if (keepsName(func, self->name.value))
+            {
+                if (selfDeclared)
+                    emitStatement(make<AstStatLocalFunction>(Location(), self, func->as<AstExprFunction>(), false, Position::missing()));
+                else
+                    emitStatement(make<AstStatFunction>(Location(), selfExpr, func->as<AstExprFunction>()));
+            }
             else
-                emitStatement(make<AstStatFunction>(Location(), make<AstExprLocal>(Location(), self, false), func->as<AstExprFunction>()));
+            {
+                if (selfDeclared)
+                    emitStatement(make<AstStatLocal>(Location(), array<AstLocal*>({self}), AstArray<AstExpr*>{}, std::nullopt));
+                emitStatement(make<AstStatAssign>(Location(), array<AstExpr*>({selfExpr}), array<AstExpr*>({func})));
+            }
             Slot& slot = state.slots[a];
             slot = Slot{};
             slot.kind = Slot::Kind::Var;

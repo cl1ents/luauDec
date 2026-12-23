@@ -29,6 +29,8 @@ struct DecompileContext
     const Chunk& chunk;
     Allocator& allocator;
     Namer namer;
+    // the bytecode carries function names (debug level 1+), so `debug.info(f, "n")` sees how each function was declared
+    bool functionNames = false;
     std::vector<std::string> comments;
     std::deque<std::vector<AstExprTable::Item>> tableItems;
     std::unordered_map<AstExprTable*, std::vector<AstExprTable::Item>*> tableStorage;
@@ -156,6 +158,10 @@ private:
     void emitStatement(AstStat* stat);
     void emitAssign(AstExpr* target, AstExpr* value);
     void storeTable(int unit, uint8_t tableReg, AstExpr* table, AstExpr* key, AstExpr* value, const char* field);
+    // whether a declaration that names `func` after `name` (`local function name`, `function t.name`, `{name = ...}`) gives it
+    // the name it had
+    bool keepsName(AstExpr* func, const char* name) const;
+    AstStat* declareFunctionLocal(AstLocal* local, AstExprFunction* func);
 
     // expressions
     AstExpr* constant(uint32_t index);
