@@ -130,10 +130,21 @@ bool isIdentifier(std::string_view s)
     return !isKeyword(s);
 }
 
+// `0/0` is folded by the compiler that reads the output, so its sign is whatever this machine's division produces
+bool divisionNanIsNegative()
+{
+    static const bool negative = []
+    {
+        volatile double zero = 0.0;
+        return std::signbit(zero / zero);
+    }();
+    return negative;
+}
+
 std::string formatNumber(double value)
 {
     if (std::isnan(value))
-        return "0/0";
+        return std::signbit(value) == divisionNanIsNegative() ? "0/0" : "-(0/0)";
 
     if (std::isinf(value))
         return value > 0 ? "math.huge" : "-math.huge";
@@ -262,7 +273,7 @@ int precedence(AstExpr* expr)
     if (AstExprConstantNumber* number = expr->as<AstExprConstantNumber>())
     {
         if (std::isnan(number->value))
-            return kPrecMul;
+            return std::signbit(number->value) == divisionNanIsNegative() ? kPrecMul : kPrecUnary;
 
         return std::signbit(number->value) ? kPrecUnary : kPrecAtom;
     }
