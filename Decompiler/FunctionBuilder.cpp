@@ -3107,6 +3107,12 @@ uint32_t FunctionBuilder::emitInstruction(uint32_t index, int unit)
     case LOP_NAMECALL:
     case LOP_NAMECALLUDATA:
     {
+        // what the method and its `self` overwrite and nothing read (`local _ = f()`) still has to run, before the object
+        if (a != b)
+            retire(a);
+        if (uint8_t(a + 1) != b)
+            retire(uint8_t(a + 1));
+
         Slot& obj = state.slots[b];
         // a value of a multiple assignment is taken through its group, which names them all
         bool ordered = obj.kind == Slot::Kind::Pending && obj.group < 0 && !isMovable(obj.expr);
