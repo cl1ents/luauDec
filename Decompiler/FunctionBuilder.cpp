@@ -3108,7 +3108,8 @@ uint32_t FunctionBuilder::emitInstruction(uint32_t index, int unit)
     case LOP_NAMECALLUDATA:
     {
         Slot& obj = state.slots[b];
-        bool ordered = obj.kind == Slot::Kind::Pending && !isMovable(obj.expr);
+        // a value of a multiple assignment is taken through its group, which names them all
+        bool ordered = obj.kind == Slot::Kind::Pending && obj.group < 0 && !isMovable(obj.expr);
         uint64_t seq = obj.seq;
         // operands of the enclosing expression, in lower registers, that were evaluated after the object: it needs a name
         for (int r = 0; r < a && ordered; ++r)
