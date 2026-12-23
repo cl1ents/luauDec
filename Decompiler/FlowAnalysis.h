@@ -30,6 +30,10 @@ struct Insn
     int multretBase = -1;
     // CALL with C=0 / GETVARARGS with B=0: the defined register is an open-ended value list
     bool producesMultret = false;
+
+    // nothing reaches this instruction. It is a NOP, except that the FORNLOOP of a loop that is entered keeps its opcode to
+    // mark the loop's end
+    bool dead = false;
 };
 
 // A short-circuit expression compiled with jumps (`a and f()`, `if c then x else y`, comparisons materialized as booleans).
@@ -96,6 +100,8 @@ public:
 
 private:
     void decode();
+    void resolveLongJumps();
+    void removeDeadCode();
     void computeLiveness();
     void detectRegions();
     void buildUnits();

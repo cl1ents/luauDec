@@ -416,6 +416,8 @@ void FlowAnalysis::decode()
         pc += insns.back().length;
     }
 
+    resolveLongJumps();
+
     insnSuccs.resize(insns.size());
     insnPreds.resize(insns.size());
 
@@ -444,9 +446,93 @@ void FlowAnalysis::decode()
                 throw DecompileError("control flow falls off the end of the function");
             insnSuccs[i].push_back(i + 1);
         }
+    }
 
+    removeDeadCode();
+
+    for (uint32_t i = 0; i < insns.size(); ++i)
         for (uint32_t s : insnSuccs[i])
             insnPreds[s].push_back(i);
+}
+
+// A jump whose offset does not fit 16 bits goes through a JUMPX that the compiler puts before it, with a jump over that:
+// `JUMP +1; JUMPX target; JUMPIF R0 -2`. Point such jumps at their real targets and drop the detour.
+void FlowAnalysis::resolveLongJumps()
+{
+    auto isDetour = [&](size_t i) {
+        return i + 2 < insns.size() && insns[i].op == LOP_JUMP && insns[i + 1].op == LOP_JUMPX && insns[i].target == int(insns[i + 2].pc);
+    };
+
+    std::vector<size_t> detours;
+    for (size_t i = 0; i < insns.size(); ++i)
+        if (isDetour(i))
+            detours.push_back(i);
+    if (detours.empty())
+        return;
+
+    std::unordered_map<int, int> targets;
+    for (size_t i : detours)
+    {
+        targets[int(insns[i].pc)] = int(insns[i + 2].pc);
+        targets[int(insns[i + 1].pc)] = insns[i + 1].target;
+    }
+    for (size_t i : detours)
+        for (size_t k : {i, i + 1})
+        {
+            insns[k].op = LOP_NOP;
+            insns[k].target = -1;
+        }
+    for (Insn& insn : insns)
+    {
+        size_t steps = 0;
+        for (auto it = targets.find(insn.target); insn.target >= 0 && it != targets.end(); it = targets.find(insn.target))
+        {
+            if (++steps > targets.size())
+                throw DecompileError("malformed bytecode: jump cycle at pc " + std::to_string(insn.pc));
+            insn.target = it->second;
+        }
+    }
+}
+
+// The compiler folds conditions into jumps but still writes the code they skip, with its jumps threaded to wherever they end up
+// (`while x and false do ... end`, `for ... do break end`). None of it runs, and its jumps look like structure that is not there.
+void FlowAnalysis::removeDeadCode()
+{
+    std::vector<bool> reached(insns.size(), false);
+    std::vector<uint32_t> work = {0};
+    while (!work.empty())
+    {
+        uint32_t i = work.back();
+        work.pop_back();
+        if (reached[i])
+            continue;
+        reached[i] = true;
+        work.insert(work.end(), insnSuccs[i].begin(), insnSuccs[i].end());
+    }
+
+    std::vector<bool> loopEnd(insns.size(), false);
+    for (uint32_t i = 0; i < insns.size(); ++i)
+        if (reached[i] && insns[i].op == LOP_FORNPREP)
+            for (uint32_t k = i + 1; k < insns.size(); ++k)
+                if (insns[k].op == LOP_FORNLOOP && LUAU_INSN_A(insns[k].word) == LUAU_INSN_A(insns[i].word))
+                {
+                    loopEnd[k] = true;
+                    break;
+                }
+
+    for (uint32_t i = 0; i < insns.size(); ++i)
+    {
+        if (reached[i])
+            continue;
+        Insn& insn = insns[i];
+        insn.dead = true;
+        if (!loopEnd[i])
+            insn.op = LOP_NOP;
+        insn.target = -1;
+        insn.uses.clear();
+        insn.defs.clear();
+        insn.producesMultret = false;
+        insnSuccs[i].clear();
     }
 }
 
@@ -499,9 +585,10 @@ void FlowAnalysis::detectRegions()
 bool FlowAnalysis::tryRegion(uint32_t begin, ValueRegion& region) const
 {
     const Insn& first = insns[begin];
-    // entering at the start from earlier code is fine; a back edge would make this a loop header
+    // entering at the start from earlier code is fine; a back edge would make this a loop header. The body of a `for` is
+    // entered from the end of the loop, but its header is the instruction before it
     bool forwardEntryOnly = std::all_of(insnPreds[begin].begin(), insnPreds[begin].end(), [&](uint32_t p) {
-        return p < begin;
+        return p < begin || insns[p].op == LOP_FORNLOOP || insns[p].op == LOP_FORGLOOP;
     });
     if (first.target <= int(first.pc) || !forwardEntryOnly)
         return false;
@@ -998,6 +1085,15 @@ void FlowAnalysis::buildWebs()
     for (size_t li = 0; li < proto.locals.size(); ++li)
     {
         const LocalVarInfo& local = proto.locals[li];
+        // a local of code that never runs: its register holds something else in the code before it
+        if (local.startpc < insnAtPc.size() && insnAtPc[local.startpc] >= 0 && insns[insnAtPc[local.startpc]].dead)
+            continue;
+        // `local b = a` can share the register of `a`, whose stores are those of `a`
+        bool alias = false;
+        for (const LocalVarInfo& other : proto.locals)
+            alias |= other.reg == local.reg && other.startpc < local.startpc && local.startpc < other.endpc;
+        if (alias)
+            continue;
         uint32_t lowerBound = 0;
         for (const LocalVarInfo& other : proto.locals)
             if (&other != &local && other.reg == local.reg && other.endpc <= local.startpc)

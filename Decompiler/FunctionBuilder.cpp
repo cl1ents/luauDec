@@ -1818,6 +1818,9 @@ void FunctionBuilder::emitRange(uint32_t begin, uint32_t end, LoopContext& loop)
 
 uint32_t FunctionBuilder::emitUnit(uint32_t u, uint32_t end, LoopContext& loop)
 {
+    if (flow.units[u].region < 0 && flow.insns[flow.units[u].first].dead)
+        return u + 1;
+
     if (!flow.jumpSources[u].empty() || !backJumps[u].empty())
         flushPending(true);
 
@@ -2116,9 +2119,13 @@ uint32_t FunctionBuilder::emitConditional(uint32_t unit, uint32_t end, LoopConte
         thenEnd = exitFalse;
         elseEnd = exitFalse;
 
-        if (exitFalse - 1 >= exitTrue)
+        uint32_t lastUnit = exitFalse - 1;
+        while (lastUnit > exitTrue && flow.units[lastUnit].region < 0 && flow.insns[flow.units[lastUnit].first].dead)
+            --lastUnit;
+
+        if (lastUnit >= exitTrue)
         {
-            const Unit& last = flow.units[exitFalse - 1];
+            const Unit& last = flow.units[lastUnit];
             const Insn& jump = flow.insns[last.first];
             if (last.region < 0 && (jump.op == LOP_JUMP || jump.op == LOP_JUMPX) && jump.target > int(jump.pc))
             {
@@ -2126,19 +2133,19 @@ uint32_t FunctionBuilder::emitConditional(uint32_t unit, uint32_t end, LoopConte
                 if (x > int(exitFalse) && x <= int(end))
                 {
                     hasElse = true;
-                    thenEnd = exitFalse - 1;
+                    thenEnd = lastUnit;
                     elseBegin = exitFalse;
                     elseEnd = uint32_t(x);
                 }
                 else if (x > int(end) && blockContinuesAt(uint32_t(x), end))
                 {
                     hasElse = true;
-                    thenEnd = exitFalse - 1;
+                    thenEnd = lastUnit;
                     elseBegin = exitFalse;
                     elseEnd = end;
                 }
                 else if (x > int(end) && exitFalse < end && loop.contains(uint32_t(x)) && x != loop.continueUnit &&
-                         isStructurable(exitFalse - 1, uint32_t(x)) && !sharedReturn(uint32_t(x)))
+                         isStructurable(lastUnit, uint32_t(x)) && !sharedReturn(uint32_t(x)))
                 {
                     // the then arm jumps out of this block, so the rest of the block is the else arm
                     hasElse = true;
