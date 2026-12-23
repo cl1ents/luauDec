@@ -186,11 +186,66 @@ std::string formatInteger(int64_t value)
     return buffer;
 }
 
+// Length of the well-formed UTF-8 sequence starting at data[i], or 0 if the bytes there are not one
+size_t utf8SequenceLength(const unsigned char* data, size_t size, size_t i)
+{
+    unsigned char c = data[i];
+    size_t length;
+    unsigned char min = 0x80, max = 0xBF; // bounds of the second byte, which rule out overlongs, surrogates and > U+10FFFF
+
+    if (c >= 0xC2 && c <= 0xDF)
+        length = 2;
+    else if (c >= 0xE0 && c <= 0xEF)
+    {
+        length = 3;
+        if (c == 0xE0)
+            min = 0xA0;
+        else if (c == 0xED)
+            max = 0x9F;
+    }
+    else if (c >= 0xF0 && c <= 0xF4)
+    {
+        length = 4;
+        if (c == 0xF0)
+            min = 0x90;
+        else if (c == 0xF4)
+            max = 0x8F;
+    }
+    else
+        return 0;
+
+    if (size - i < length || data[i + 1] < min || data[i + 1] > max)
+        return 0;
+
+    for (size_t k = 2; k < length; ++k)
+        if ((data[i + k] & 0xC0) != 0x80)
+            return 0;
+
+    return length;
+}
+
 void appendEscaped(std::string& out, const char* data, size_t size, bool interpolated)
 {
+    const unsigned char* bytes = reinterpret_cast<const unsigned char*>(data);
+
     for (size_t i = 0; i < size; ++i)
     {
-        unsigned char c = static_cast<unsigned char>(data[i]);
+        unsigned char c = bytes[i];
+
+        // Valid UTF-8 stays readable; any other high byte is escaped, so the output is text and the bytes survive
+        if (c >= 0x80)
+        {
+            if (size_t length = utf8SequenceLength(bytes, size, i))
+            {
+                out.append(data + i, length);
+                i += length - 1;
+            }
+            else
+            {
+                out += "\\" + std::to_string(unsigned(c));
+            }
+            continue;
+        }
 
         switch (c)
         {
@@ -231,6 +286,7 @@ void appendEscaped(std::string& out, const char* data, size_t size, bool interpo
             if (c < 0x20 || c == 0x7F)
             {
                 char buffer[8];
+                // three digits, so a digit after it can't extend the escape
                 snprintf(buffer, sizeof(buffer), "\\%03u", unsigned(c));
                 out += buffer;
             }
